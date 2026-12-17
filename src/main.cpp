@@ -21,9 +21,10 @@
 #include <driver/rtc_io.h>
 #include <driver/pulse_cnt.h>
 #include <hal/usb_serial_jtag_ll.h>
+#include <soc/usb_serial_jtag_struct.h>
 #include <sys/time.h>
 
-#define FW_VERSION "2.0"
+#define FW_VERSION "2.1"
 
 // ---------------------------------------------------------------- пины
 // Разъём модуля: CON SDA SCL PSH TRA TRB BAK GND VCC
@@ -670,6 +671,20 @@ void reply(bool ok, const char* err = nullptr) {
   else { Serial.print("ERR "); Serial.println(err ? err : "error"); }
 }
 
+// Обход дедлока TX в HWCDC arduino-esp32 3.3.12: после Serial.begin() бит
+// SERIAL_IN_EMPTY_INT_RAW может остаться 0, и тогда первый же ответ, положенный HWCDC
+// в кольцевой буфер, никогда не уходит в USB: ISR (единственный, кто пишет в FIFO)
+// ждёт прерывание, а железо его не выставит, пока хост не прочитает уже выставленный пакет —
+// которого нет. Хост при этом видит NAK, а Serial.printf блокируется (зависает цикл).
+// Пустой flush заставляет контроллер выставить хосту пакет (ZLP); когда хост его прочитает,
+// железо выставит SERIAL_IN_EMPTY, и штатный обработчик выльет кольцо в USB.
+static void usbTxKick() {
+  if (!USB_SERIAL_JTAG.int_raw.serial_in_empty_int_raw && usb_serial_jtag_ll_txfifo_writable()) {
+    usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
+    usb_serial_jtag_ll_txfifo_flush();
+  }
+}
+
 String nextToken(String& s) {
   s.trim();
   int sp = s.indexOf(' ');
@@ -886,8 +901,10 @@ void handleSerial() {
     char c = Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
+      bool nonEmpty = serialLine.length() > 0;
       processCommand(serialLine);
       serialLine = "";
+      if (nonEmpty) usbTxKick();
       lastActivity = millis();
       if (screen != SCR_PIN && screen != SCR_MESSAGE && displayOn) redraw();
     } else if (serialLine.length() < 300) {
@@ -1004,6 +1021,7 @@ void setup() {
     uint8_t drop;
     usb_serial_jtag_ll_read_rxfifo(&drop, 1);
   }
+  usbTxKick();
 
   initButton(bCon);
   initButton(bBak);
