@@ -73,7 +73,8 @@ class UsbCdcPort(manager: UsbManager, device: UsbDevice) : Closeable {
         val lineCoding = byteArrayOf(0x00, 0xC2.toByte(), 0x01, 0x00, 0x00, 0x00, 0x08)
         connection.controlTransfer(0x21, 0x20, 0, ifNum, lineCoding, lineCoding.size, 1000)
         // SET_CONTROL_LINE_STATE: DTR=1, RTS=1 одним запросом.
-        // Комбинация RTS=1/DTR=0 у ESP32 означает сброс, поэтому ставим обе линии сразу.
+        // По TRM ESP32-C6 (таблица 32.3-2) RTS=1/DTR=0 — сброс чипа, RTS=0/DTR=1 —
+        // флаг загрузчика, а RTS=1/DTR=1 — «ничего не делать». Нам нужно именно последнее.
         connection.controlTransfer(0x21, 0x22, 0x03, ifNum, null, 0, 1000)
     }
 
@@ -116,21 +117,33 @@ class TokenClient(private val port: UsbCdcPort) {
         }
     }
 
-    /** Ждёт, пока прошивка начнёт отвечать (токен мог только что загрузиться). */
+    /**
+     * Ждёт, пока прошивка начнёт отвечать (токен мог только что загрузиться).
+     *
+     * Важно не писать в порт в первые ~1.5 с после появления устройства: на ESP32-C6
+     * (USB-Serial/JTAG, Hardware CDC) байты, пришедшие до Serial.begin(), в ядре
+     * arduino-esp32 3.3.13+ навсегда «заклинивают» приём (espressif/arduino-esp32#13137),
+     * и токен перестаёт отвечать до аппаратного сброса. Поэтому сначала ждём, потом
+     * осторожно пробуем короткими запросами с паузами.
+     */
     @Synchronized
     fun waitReady() {
-        repeat(6) {
+        // При подключении к телефону токен стартует с нуля: даём ему дойти до setup().
+        try { Thread.sleep(1200) } catch (_: InterruptedException) {}
+        var lastError: IOException? = null
+        repeat(8) { attempt ->
             try {
                 port.write("\n".toByteArray())
-                discard(200)
-                command("info", 1500)
-                discard(100)
+                discard(80)
+                command("info", 800)
+                discard(80)
                 return
-            } catch (_: IOException) {
-                // ещё не готов — пробуем снова
+            } catch (e: IOException) {
+                lastError = e
+                try { Thread.sleep(250L + attempt * 100L) } catch (_: InterruptedException) {}
             }
         }
-        throw IOException("Токен не отвечает. Переподключите кабель.")
+        throw IOException("Токен не отвечает. Нажмите RESET на токене или переподключите кабель.", lastError)
     }
 
     private fun discard(ms: Int) {

@@ -20,6 +20,7 @@
 #include <esp_sleep.h>
 #include <driver/rtc_io.h>
 #include <driver/pulse_cnt.h>
+#include <hal/usb_serial_jtag_ll.h>
 #include <sys/time.h>
 
 #define FW_VERSION "2.0"
@@ -50,6 +51,14 @@ static const int ENC_DIR              = 1;
 static const uint16_t SLEEP_OPTIONS[] = {15, 30, 60, 120, 300};  // секунды
 static const uint8_t  SLEEP_OPTION_COUNT = sizeof(SLEEP_OPTIONS) / sizeof(SLEEP_OPTIONS[0]);
 static const uint8_t  BRIGHTNESS_LEVELS  = 10;
+
+// SH1106 — 132 колонки памяти на 128 видимых, U8g2 штатно пишет буфер начиная с колонки 2.
+// Попадаются модули, у которых стекло смещено на 1 колонку (или контроллер с 128 колонками):
+// тогда картинка съезжает, а «лишние» пиксели заворачиваются полоской с другой стороны.
+// Сдвиг можно подобрать в меню «Сдвиг» (0..4), значение хранится в NVS.
+static const uint8_t  DISP_XOFFSET_MIN  = 0;
+static const uint8_t  DISP_XOFFSET_MAX  = 4;
+static const uint8_t  DISP_XOFFSET_DEF  = 2;
 
 enum Algo : uint8_t { ALG_SHA1 = 0, ALG_SHA256 = 1, ALG_SHA512 = 2 };
 static const char* ALGO_NAMES[] = {"SHA1", "SHA256", "SHA512"};
@@ -82,6 +91,7 @@ int16_t tzMinutes = 0;
 uint8_t brightness = 7;   // 1..10
 uint8_t sleepIdx   = 2;   // индекс в SLEEP_OPTIONS (60 с)
 bool    flipped    = false;
+uint8_t xOffset    = DISP_XOFFSET_DEF;   // гориз. сдвиг буфера, колонок
 
 bool     serialAuthed = false;
 bool     displayOn    = true;
@@ -295,6 +305,7 @@ void loadAll() {
   brightness = constrain(prefs.getUChar("bright", 7), 1, BRIGHTNESS_LEVELS);
   sleepIdx   = min<uint8_t>(prefs.getUChar("sleep", 2), SLEEP_OPTION_COUNT - 1);
   flipped    = prefs.getBool("flip", false);
+  xOffset    = constrain(prefs.getUChar("xoff", DISP_XOFFSET_DEF), DISP_XOFFSET_MIN, DISP_XOFFSET_MAX);
 }
 
 void wipeAll() {
@@ -356,6 +367,9 @@ void applyDisplaySettings() {
   // SH1106 почти не меняет яркость по контрасту в нижней половине — берём рабочий диапазон.
   u8g2.setContrast(map(brightness, 1, BRIGHTNESS_LEVELS, 1, 255));
   u8g2.setFlipMode(flipped ? 1 : 0);
+  // setFlipMode() сбрасывает x_offset к табличному значению U8g2 (2), поэтому ставим свой
+  // сдвиг после него; иначе подбор сдвига перестанет работать после поворота экрана.
+  u8g2.getU8x8()->x_offset = xOffset;
 }
 
 void showMessage(const char* msg, uint32_t ms, Screen next) {
@@ -503,10 +517,10 @@ void drawAccountList() {
 }
 
 // ---------------------------------------------------------------- экран: меню
-enum MenuItem { MI_ACCOUNTS, MI_BRIGHTNESS, MI_SLEEP, MI_FLIP, MI_ABOUT, MI_LOCK, MI_COUNT };
+enum MenuItem { MI_ACCOUNTS, MI_BRIGHTNESS, MI_SLEEP, MI_FLIP, MI_XOFFSET, MI_ABOUT, MI_LOCK, MI_COUNT };
 
 const char* menuLabel(uint8_t i) {
-  static const char* L[] = {"Аккаунты", "Яркость", "Автосон", "Поворот", "О токене", "Заблокировать"};
+  static const char* L[] = {"Аккаунты", "Яркость", "Автосон", "Поворот", "Сдвиг", "О токене", "Заблокировать"};
   return i < MI_COUNT ? L[i] : "";
 }
 
@@ -519,6 +533,7 @@ const char* menuValue(uint8_t i) {
       else snprintf(buf, sizeof buf, "%u мин", SLEEP_OPTIONS[sleepIdx] / 60);
       return buf;
     case MI_FLIP: return flipped ? "180°" : "нет";
+    case MI_XOFFSET: snprintf(buf, sizeof buf, "%u", xOffset); return buf;
     default: return "";
   }
 }
@@ -933,6 +948,7 @@ void saveSettings() {
   prefs.putUChar("bright", brightness);
   prefs.putUChar("sleep", sleepIdx);
   prefs.putBool("flip", flipped);
+  prefs.putUChar("xoff", xOffset);
 }
 
 void handleMenuScreen(const Input& in) {
@@ -940,6 +956,7 @@ void handleMenuScreen(const Input& in) {
     if (in.turn) {
       if (menuCursor == MI_BRIGHTNESS) brightness = constrain((int)brightness + in.turn, 1, BRIGHTNESS_LEVELS);
       if (menuCursor == MI_SLEEP)      sleepIdx = constrain((int)sleepIdx + in.turn, 0, SLEEP_OPTION_COUNT - 1);
+      if (menuCursor == MI_XOFFSET)    xOffset = constrain((int)xOffset + in.turn, DISP_XOFFSET_MIN, DISP_XOFFSET_MAX);
       applyDisplaySettings();
     }
     if (in.ok || in.back) { menuEditing = false; saveSettings(); }
@@ -957,6 +974,7 @@ void handleMenuScreen(const Input& in) {
       break;
     case MI_BRIGHTNESS:
     case MI_SLEEP:
+    case MI_XOFFSET:
       menuEditing = true;
       break;
     case MI_FLIP:
@@ -976,6 +994,16 @@ void handleMenuScreen(const Input& in) {
 // ---------------------------------------------------------------- setup / loop
 void setup() {
   Serial.begin(115200);
+  // Обход регрессии arduino-esp32 3.3.13+ (espressif/arduino-esp32#13137): HWCDC::begin()
+  // сбрасывает флаг SERIAL_OUT_RECV_PKT, и если хост (Android-приложение, терминал) успел
+  // прислать пакет до Serial.begin(), он навсегда застревает в RX FIFO USB-Serial/JTAG —
+  // приём больше не работает до перезагрузки кнопкой RESET. Вычитываем FIFO сами, тогда
+  // контроллер снова принимает пакеты и штатный обработчик оживает. Байты, пришедшие до
+  // начала работы, всё равно мусорные (приложение шлёт лишь пустую строку-«пинг»).
+  while (usb_serial_jtag_ll_rxfifo_data_available()) {
+    uint8_t drop;
+    usb_serial_jtag_ll_read_rxfifo(&drop, 1);
+  }
 
   initButton(bCon);
   initButton(bBak);
