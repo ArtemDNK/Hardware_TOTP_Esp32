@@ -24,7 +24,7 @@
 #include <soc/usb_serial_jtag_struct.h>
 #include <sys/time.h>
 
-#define FW_VERSION "2.1"
+#define FW_VERSION "2.2"
 
 // ---------------------------------------------------------------- пины
 // Разъём модуля: CON SDA SCL PSH TRA TRB BAK GND VCC
@@ -671,17 +671,29 @@ void reply(bool ok, const char* err = nullptr) {
   else { Serial.print("ERR "); Serial.println(err ? err : "error"); }
 }
 
-// Обход дедлока TX в HWCDC arduino-esp32 3.3.12: после Serial.begin() бит
-// SERIAL_IN_EMPTY_INT_RAW может остаться 0, и тогда первый же ответ, положенный HWCDC
-// в кольцевой буфер, никогда не уходит в USB: ISR (единственный, кто пишет в FIFO)
-// ждёт прерывание, а железо его не выставит, пока хост не прочитает уже выставленный пакет —
-// которого нет. Хост при этом видит NAK, а Serial.printf блокируется (зависает цикл).
-// Пустой flush заставляет контроллер выставить хосту пакет (ZLP); когда хост его прочитает,
-// железо выставит SERIAL_IN_EMPTY, и штатный обработчик выльет кольцо в USB.
-static void usbTxKick() {
-  if (!USB_SERIAL_JTAG.int_raw.serial_in_empty_int_raw && usb_serial_jtag_ll_txfifo_writable()) {
-    usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
-    usb_serial_jtag_ll_txfifo_flush();
+// Расклинивание зависшего TX-эндпоинта USB-Serial/JTAG (esp-idf#19509 / IDFGH-18791).
+// После сброса чипа EP1 может остаться в состоянии «idle (state=1), но
+// ep1_conf.serial_in_ep_data_free=0»: хост шлёт IN-токены и получает NAK,
+// SERIAL_IN_EMPTY не приходит, кольцевой буфер HWCDC не уходит в USB, а Serial.printf
+// блокирует главный цикл (на Android проявляется как «токен завис при подключении»,
+// на ПК чаще не ловится из-за другого тайминга открытия порта). Лечится повторной
+// записью WR_DONE (txfifo_flush) уже после прихода IN-токена от хоста: тогда data_free
+// возвращается в 1, срабатывает SERIAL_IN_EMPTY и штатный ISR выливает буфер в USB.
+static bool usjStuckLatched = false;
+static void usbTxRecover() {
+  bool stuck = !USB_SERIAL_JTAG.ep1_conf.serial_in_ep_data_free &&
+               USB_SERIAL_JTAG.in_ep1_st.in_ep1_state == 1;
+  if (!stuck) { usjStuckLatched = false; return; }
+  if (!usjStuckLatched) {
+    // защёлкнули ожидание свежего IN-токена (сбросить старый латч)
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
+    usjStuckLatched = true;
+    return;
+  }
+  if (USB_SERIAL_JTAG.int_raw.val & USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1) {
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
+    usb_serial_jtag_ll_txfifo_flush();   // WR_DONE=1 расклинивает EP1
+    usjStuckLatched = false;
   }
 }
 
@@ -901,10 +913,9 @@ void handleSerial() {
     char c = Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
-      bool nonEmpty = serialLine.length() > 0;
+      usbTxRecover();
       processCommand(serialLine);
       serialLine = "";
-      if (nonEmpty) usbTxKick();
       lastActivity = millis();
       if (screen != SCR_PIN && screen != SCR_MESSAGE && displayOn) redraw();
     } else if (serialLine.length() < 300) {
@@ -1021,7 +1032,6 @@ void setup() {
     uint8_t drop;
     usb_serial_jtag_ll_read_rxfifo(&drop, 1);
   }
-  usbTxKick();
 
   initButton(bCon);
   initButton(bBak);
@@ -1056,6 +1066,7 @@ void setup() {
 }
 
 void loop() {
+  usbTxRecover();
   handleSerial();
 
   Ev con = pollButton(bCon);
